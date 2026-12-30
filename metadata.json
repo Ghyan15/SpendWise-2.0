@@ -1,0 +1,8 @@
+{
+  "name": " SpendWise 2.0.1",
+  "description": "The wiser way to spend. Intelligent personal finance, subscription tracking, budget carry-over, Safe to Spend, and What-if purchase simulation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

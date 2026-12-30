@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>SpendWise — The wiser way to spend</title>
+    <meta name="description" content="The wiser way to spend. Intelligent personal finance, subscription tracking, budget carry-over, Safe to Spend, and What-if purchase simulation." />
+    <meta property="og:title" content="SpendWise — The wiser way to spend" />
+    <meta property="og:description" content="The wiser way to spend. Intelligent personal finance, subscription tracking, budget carry-over, Safe to Spend, and What-if purchase simulation." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon-light-64.png" media="(prefers-color-scheme: light)" />
+    <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon-dark-64.png" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon-dark-64.png" />
+    <link rel="apple-touch-icon" sizes="256x256" href="/assets/spendwise-icon-light.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Noto+Sans+Devanagari:wght@400;500;600;700&family=Noto+Sans+Gujarati:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400..800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var h = document.documentElement;
+          h.style.setProperty('--sw-glass-t', '0.6');
+          h.style.setProperty('--sw-glass-blur-scale', '1');
+          h.style.setProperty('--sw-glass-refl', '1');
+          h.style.setProperty('--sw-glass-refr', '1');
+          h.style.setProperty('--sw-glass-depth', '1');
+          h.style.setProperty('--sw-glass-mag', '1');
+          if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            h.classList.add('sw-reduced-motion');
+          }
+          var raw = localStorage.getItem('spendwise_fb_app_prefs');
+          if (raw) {
+            var p = JSON.parse(raw);
+            if (p && p.reducedMotion) h.classList.add('sw-reduced-motion');
+            if (p && p.reducedTransparency) h.classList.add('sw-reduced-transparency');
+            if (p && p.highContrast) h.classList.add('sw-high-contrast');
+            if (p && p.lightweightEffects) h.classList.add('sw-lightweight-effects');
+            if (p && (p.reducedTransparency || p.highContrast)) {
+              h.style.setProperty('--sw-glass-t', '0');
+              h.style.setProperty('--sw-glass-blur-scale', '0');
+              h.style.setProperty('--sw-glass-refl', '0');
+              h.style.setProperty('--sw-glass-refr', '0');
+              h.style.setProperty('--sw-glass-depth', '0.35');
+              h.style.setProperty('--sw-glass-mag', '0');
+            } else if (p) {
+              var gt = typeof p.glassTransparency === 'number' && isFinite(p.glassTransparency)
+                ? Math.max(0, Math.min(100, p.glassTransparency)) : 60;
+              var t = gt / 100;
+              var gb = typeof p.glassBlur === 'number' && isFinite(p.glassBlur)
+                ? Math.max(0, Math.min(100, p.glassBlur)) : 55;
+              var gr = typeof p.glassReflection === 'number' && isFinite(p.glassReflection)
+                ? Math.max(0, Math.min(100, p.glassReflection)) : 55;
+              var gfr = typeof p.glassRefraction === 'number' && isFinite(p.glassRefraction)
+                ? Math.max(0, Math.min(100, p.glassRefraction)) : 60;
+              var gd = typeof p.glassDepth === 'number' && isFinite(p.glassDepth)
+                ? Math.max(0, Math.min(100, p.glassDepth)) : 55;
+              var gm = typeof p.glassMagnification === 'number' && isFinite(p.glassMagnification)
+                ? Math.max(0, Math.min(100, p.glassMagnification)) : 55;
+              h.style.setProperty('--sw-glass-t', t.toFixed(3));
+              h.style.setProperty('--sw-glass-blur-scale', p.lightweightEffects ? '0' : Math.max(0, Math.min(1.8, (gb / 55) * (0.35 + t * 0.65))).toFixed(3));
+              h.style.setProperty('--sw-glass-refl', p.lightweightEffects ? '0.15' : Math.max(0, Math.min(1.6, gr / 55)).toFixed(3));
+              h.style.setProperty('--sw-glass-refr', p.lightweightEffects ? '0' : Math.max(0, Math.min(1.6, gfr / 60)).toFixed(3));
+              h.style.setProperty('--sw-glass-depth', Math.max(0.25, Math.min(1.65, gd / 55)).toFixed(3));
+              h.style.setProperty('--sw-glass-mag', Math.max(0, Math.min(1.4, gm / 55)).toFixed(3));
+            }
+            if (p && p.theme === 'dark') h.classList.add('dark');
+            else if (p && p.theme === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+              h.classList.add('dark');
+            }
+          } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            h.classList.add('dark');
+          }
+          var isAutostart = new URLSearchParams(window.location.search).get('autostart') === '1';
+          var navType = 'unknown';
+          try {
+            var navEntries = window.performance && window.performance.getEntriesByType && window.performance.getEntriesByType('navigation');
+            if (navEntries && navEntries.length > 0 && navEntries[0] && navEntries[0].type) {
+              navType = navEntries[0].type;
+            } else if (window.performance && window.performance.navigation) {
+              navType = window.performance.navigation.type === 1 ? 'reload' : window.performance.navigation.type === 2 ? 'back_forward' : 'navigate';
+            }
+          } catch (ne) {}
+          var hasIntroMarker = false;
+          var hasSessionMarker = false;
+          try {
+            hasIntroMarker = window.sessionStorage.getItem('sw_intro_session_v1') === '1';
+            hasSessionMarker = Boolean(window.sessionStorage.getItem('sw_session_v1'));
+          } catch (se) {}
+          if (!isAutostart && navType !== 'reload' && navType !== 'back_forward' && !hasIntroMarker && !hasSessionMarker) {
+            h.setAttribute('data-sw-boot', 'intro');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="sw-boot-splash" class="sw-boot-splash" aria-hidden="true"></div>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

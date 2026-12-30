@@ -1,0 +1,1242 @@
+diff --git a/src/components/LiquidGlassNav.tsx b/src/components/LiquidGlassNav.tsx
+--- a/src/components/LiquidGlassNav.tsx
++++ b/src/components/LiquidGlassNav.tsx
+@@ -21,6 +21,7 @@
+   resolveOpticalQuality,
+   shouldCancelOnLostPointerCapture,
+   shouldSuppressNavClick,
++  startLensGlide,
+   stepLensSpring,
+ } from '../utils/glassOpticsPhysics';
+ import {
+@@ -55,7 +56,6 @@
+ 
+ interface LensControllerOptions {
+   axis: 'x' | 'y';
+-  cornerRadius: number;
+   itemIds: string[];
+   activeId: string | null;
+   animationRate: GlassAnimationRate | null;
+@@ -83,7 +83,6 @@
+ function useOpticalLensController(options: LensControllerOptions) {
+   const {
+     axis,
+-    cornerRadius,
+     itemIds,
+     activeId,
+     animationRate,
+@@ -126,6 +125,9 @@
+     }
+   );
+   const useWebGL = resolvedQuality !== 'lightweight';
++  // Keep the restoration listener attached while the CSS fallback is visible.
++  const mountWebGL = useWebGL || (contextLost && opticsMode !== 'lightweight' &&
++    !highContrast && !reducedTransparency && !lightweightEffects);
+ 
+   // Live mirrors in refs so pointer handlers & rAF callbacks never read stale closures
+   const slotsRef = useRef<LensRect[]>([]);
+@@ -179,6 +181,12 @@
+     if (!force && !textureDirtyRef.current) return;
+ 
+     const tr = track.getBoundingClientRect();
++    // Absolute positioning starts at the padding box. Geometry and artwork
++    // are both measured from the border box (1px on the phone dock).
++    if (canvasRef.current) {
++      canvasRef.current.style.left = `-${LENS_CANVAS_PAD_PX + track.clientLeft}px`;
++      canvasRef.current.style.top = `-${LENS_CANVAS_PAD_PX + track.clientTop}px`;
++    }
+     if (tr.width <= 0 || tr.height <= 0) return;
+ 
+     const destButtons = itemRefs.current.slice(0, itemIdsRef.current.length);
+@@ -209,9 +217,17 @@
+     const crossPos = curCrossRef.current;
+     const opacity = size > 0 ? 1 : 0;
+ 
+-    const { scaleX, scaleY } = isReduced
++    const deformation = isReduced
+       ? { scaleX: 1, scaleY: 1 }
+-      : computeDeformationScale(axis, s.lift, s.stretch);
++      : computeDeformationScale(axis, s.lift, s.stretch, {
++          x: s.pos, width: size, trackWidth: trackRectRef.current?.width ?? 0,
++        });
++
++    // Wide rows only have a few pixels of horizontal clearance.
++    const scaleX = axis === 'y'
++      ? Math.min(deformation.scaleX, 1 + 8 / Math.max(1, crossSize))
++      : deformation.scaleX;
++    const scaleY = deformation.scaleY;
+ 
+     const speedNorm = Math.min(1, Math.abs(s.vel) / 1400);
+     const opticalParams = computeOpticalParams({
+@@ -242,7 +258,6 @@
+         y,
+         w,
+         h,
+-        cornerRadius,
+         scaleX,
+         scaleY,
+         opacity,
+@@ -268,9 +283,13 @@
+     if (lensEl) {
+       // Keep fallback CSS lens hidden when WebGL2 is actively rendering so there is never a double bubble
+       lensEl.style.opacity = renderedWithWebGL ? '0' : String(opacity);
+-      lensEl.style.width = `${Math.max(0, w)}px`;
+-      lensEl.style.height = `${Math.max(0, h)}px`;
+-      lensEl.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${scaleX.toFixed(4)}, ${scaleY.toFixed(4)})`;
++      // Size the fallback before rounding. A non-uniform CSS scale would
++      // turn the round caps into ellipses while the glass is stretching.
++      const width = Math.max(0, w * scaleX);
++      const height = Math.max(0, h * scaleY);
++      lensEl.style.width = `${width}px`;
++      lensEl.style.height = `${height}px`;
++      lensEl.style.transform = `translate3d(${x + (w - width) / 2}px, ${y + (h - height) / 2}px, 0)`;
+       lensEl.dataset.lifted = s.lift > 0.12 ? 'true' : 'false';
+       lensEl.dataset.state = s.interaction;
+       lensEl.dataset.webgl = renderedWithWebGL ? 'true' : 'false';
+@@ -325,12 +344,12 @@
+             : '';
+       }
+     }
+-  }, [axis, cornerRadius, syncTextureIfNeeded]);
++  }, [axis, syncTextureIfNeeded]);
+ 
+   // Mount/unmount WebGL2 renderer strictly based on `useWebGL` tier AND actual breakpoint visibility
+   useEffect(() => {
+     const canvas = canvasRef.current;
+-    if (!useWebGL || !canvas || !isTrackVisible) {
++    if (!mountWebGL || !canvas || !isTrackVisible) {
+       if (rendererRef.current) {
+         rendererRef.current.dispose();
+         rendererRef.current = null;
+@@ -354,6 +373,7 @@
+     useWebGLRef.current = ready;
+     textureDirtyRef.current = true;
+     if (ready) {
++      setContextLost(false);
+       syncTextureIfNeeded(true);
+       renderVisualFrame();
+     }
+@@ -364,7 +384,7 @@
+         rendererRef.current = null;
+       }
+     };
+-  }, [useWebGL, isTrackVisible, renderVisualFrame, syncTextureIfNeeded]);
++  }, [mountWebGL, isTrackVisible, renderVisualFrame, syncTextureIfNeeded]);
+ 
+   const computeLightTargets = useCallback(() => {
+     const s = springRef.current;
+@@ -571,6 +591,7 @@
+           if (snap || !initializedRef.current || rateRef.current === null) {
+             targetPosRef.current = nextPos;
+             targetSizeRef.current = nextSize;
++            springRef.current.glide = null;
+             springRef.current.pos = nextPos;
+             springRef.current.size = nextSize;
+             springRef.current.vel = 0;
+@@ -587,6 +608,11 @@
+           ) {
+             targetPosRef.current = nextPos;
+             targetSizeRef.current = nextSize;
++            // Native clicks, keyboard activation and navigation shortcuts
++            // share the same glide. A completed drag already set its target.
++            if (springRef.current.size > 0 && !ownershipRef.current.startedOnDest) {
++              startLensGlide(springRef.current, nextPos, nextSize);
++            }
+             if (springRef.current.interaction === 'resting') {
+               springRef.current.interaction = 'settling';
+             }
+@@ -598,6 +624,7 @@
+       } else {
+         targetPosRef.current = 0;
+         targetSizeRef.current = 0;
++        springRef.current.glide = null;
+         springRef.current.size = 0;
+         springRef.current.interaction = 'resting';
+         renderVisualFrame();
+@@ -625,7 +652,8 @@
+     ro?.observe(track);
+     window.addEventListener('resize', onLayoutShift, { passive: true });
+     window.addEventListener('orientationchange', onLayoutShift, { passive: true });
+-    window.addEventListener('scroll', onLayoutShift, { passive: true });
++    // Pointer-down remeasures viewport coordinates. Scrolling alone does
++    // not invalidate track-local artwork or interrupt a settling spring.
+ 
+     let fontsCancelled = false;
+     if (typeof document !== 'undefined' && document.fonts?.ready) {
+@@ -642,7 +670,6 @@
+       ro?.disconnect();
+       window.removeEventListener('resize', onLayoutShift);
+       window.removeEventListener('orientationchange', onLayoutShift);
+-      window.removeEventListener('scroll', onLayoutShift);
+       if (windowFallbackCleanupRef.current) {
+         windowFallbackCleanupRef.current();
+         windowFallbackCleanupRef.current = null;
+@@ -690,8 +717,9 @@
+       const tr = trackRectRef.current;
+       if (!tr) return;
+       const s = springRef.current;
+-      const lensX = axis === 'x' ? s.pos : curCrossRef.current;
+-      const lensY = axis === 'x' ? curCrossRef.current : s.pos;
++      const pos = s.interaction === 'dragging' || s.interaction === 'holding' ? targetPosRef.current : s.pos;
++      const lensX = axis === 'x' ? pos : curCrossRef.current;
++      const lensY = axis === 'x' ? curCrossRef.current : pos;
+       const lensW = axis === 'x' ? s.size : curCrossSizeRef.current;
+       const lensH = axis === 'x' ? curCrossSizeRef.current : s.size;
+       const lx = clientX - tr.left;
+@@ -805,6 +833,8 @@
+         return;
+       }
+ 
++      // A fresh destination press is not a delayed click from a previous swipe.
++      ownership.suppressClicksUntil = 0;
+       // Refresh cached slot rects once at gesture start
+       measure(false);
+       ownership.activePointerId = e.pointerId;
+@@ -817,6 +847,12 @@
+       // Immediate touch acknowledgment — zero artificial hold delay!
+       const s = springRef.current;
+       s.interaction = 'holding';
++      const pressed = slotsRef.current.find((slot) => slot.id === tabBtn.dataset.navPage);
++      if (pressed && s.size > 0 && rateRef.current !== null) {
++        targetPosRef.current = axis === 'x' ? pressed.x : pressed.y;
++        targetSizeRef.current = axis === 'x' ? pressed.w : pressed.h;
++        startLensGlide(s, targetPosRef.current, targetSizeRef.current);
++      }
+       updateTouchLocal(e.clientX, e.clientY);
+ 
+       const tr = trackRectRef.current;
+@@ -863,6 +899,7 @@
+         if (primaryDelta >= DRAG_THRESHOLD_PX) {
+           ownership.isDragging = true;
+           ownership.didDragMove = true;
++          springRef.current.glide = null;
+           springRef.current.interaction = 'dragging';
+ 
+           // Establish explicit pointer capture on the track container.
+@@ -1021,7 +1058,6 @@
+ 
+   const lens = useOpticalLensController({
+     axis: 'y',
+-    cornerRadius: 16,
+     itemIds,
+     activeId: activePage,
+     animationRate,
+@@ -1039,7 +1075,7 @@
+     <nav
+       ref={lens.trackRef}
+       data-testid={`${testIdPrefix}-glass-nav`}
+-      className="relative flex-1 flex flex-col gap-1 overflow-visible px-0.5 py-0.5 select-none touch-pan-y"
++      className="relative flex-1 flex flex-col gap-1 overflow-visible rounded-full px-0.5 py-0.5 select-none"
+       style={{ WebkitTouchCallout: 'none', WebkitUserSelect: 'none' }}
+       onPointerDown={lens.onPointerDown}
+       onPointerMove={lens.onPointerMove}
+@@ -1069,10 +1105,10 @@
+         ref={lens.lensRef}
+         aria-hidden="true"
+         data-testid={`${testIdPrefix}-glass-lens`}
+-        className="sw-glass-lens pointer-events-none absolute top-0 left-0 z-[5] rounded-2xl overflow-hidden"
++        className="sw-glass-lens pointer-events-none absolute top-0 left-0 z-[5] rounded-full overflow-hidden"
+         style={{ opacity: 0 }}
+       >
+-        <div className="sw-lens-sheen absolute inset-0 rounded-2xl pointer-events-none" />
++        <div className="sw-lens-sheen absolute inset-0 rounded-full pointer-events-none" />
+       </div>
+ 
+       {items.map((item, idx) => {
+@@ -1094,9 +1130,10 @@
+               if (lens.shouldSuppressClick()) return;
+               onSelect(item.id);
+             }}
++            style={{ touchAction: 'pan-x pinch-zoom' }}
+             className={`relative z-10 flex items-center ${
+               collapsed ? 'justify-center px-0' : 'gap-3 px-3.5'
+-            } py-2.5 min-h-[44px] rounded-2xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#7045D9] dark:focus-visible:outline-[#B99AFF] focus-visible:-outline-offset-2 ${
++            } py-2.5 min-h-[44px] rounded-full text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#7045D9] dark:focus-visible:outline-[#B99AFF] focus-visible:-outline-offset-2 ${
+               active
+                 ? 'text-[#5A31BE] dark:text-[#E5DBFF] font-semibold'
+                 : 'text-[#423363] dark:text-[#DCD5F2] hover:text-[#24163D] dark:hover:text-white'
+@@ -1164,7 +1201,6 @@
+ 
+   const lens = useOpticalLensController({
+     axis: 'x',
+-    cornerRadius: 21,
+     itemIds: DOCK_DEST_IDS,
+     activeId: activeDestId,
+     animationRate,
+@@ -1200,7 +1236,7 @@
+           if (lens.shouldSuppressClick()) return;
+           onNavigate(pageId);
+         }}
+-        className={`relative z-10 flex flex-col items-center justify-center gap-0.5 min-h-[50px] min-w-0 px-0.5 rounded-[20px] transition-colors select-none focus-visible:outline-2 focus-visible:outline-[#7045D9] dark:focus-visible:outline-[#B99AFF] focus-visible:-outline-offset-2 ${
++        className={`relative z-10 flex flex-col items-center justify-center gap-0.5 min-h-[50px] min-w-0 px-0.5 rounded-full transition-colors select-none focus-visible:outline-2 focus-visible:outline-[#7045D9] dark:focus-visible:outline-[#B99AFF] focus-visible:-outline-offset-2 ${
+           active
+             ? 'text-[#5A31BE] dark:text-[#E5DBFF] font-semibold'
+             : 'text-[#423363] dark:text-[#DCD5F2]'
+@@ -1237,7 +1273,7 @@
+         onPointerLeave={lens.onPointerLeave}
+         onContextMenu={lens.onContextMenu}
+         style={{ WebkitTouchCallout: 'none', WebkitUserSelect: 'none' }}
+-        className="pointer-events-auto relative w-full max-w-[430px] sw-glass-capsule rounded-[28px] p-1.5 grid grid-cols-[1fr_1.22fr_50px_1fr_1fr] items-center gap-0.5 touch-pan-y select-none"
++        className="pointer-events-auto relative w-full max-w-[430px] sw-glass-capsule rounded-full p-1.5 grid grid-cols-[1fr_1.22fr_50px_1fr_1fr] items-center gap-0.5 touch-pan-y select-none"
+       >
+         {/* Synchronized WebGL2 Optical Liquid Glass Lens Canvas (floats over artwork while pointer passes through) */}
+         <canvas
+@@ -1259,10 +1295,10 @@
+           ref={lens.lensRef}
+           aria-hidden="true"
+           data-testid="dock-glass-lens"
+-          className="sw-glass-lens pointer-events-none absolute top-0 left-0 z-[5] rounded-[21px] overflow-hidden"
++          className="sw-glass-lens pointer-events-none absolute top-0 left-0 z-[5] rounded-full overflow-hidden"
+           style={{ opacity: 0 }}
+         >
+-          <div className="sw-lens-sheen absolute inset-0 rounded-[21px] pointer-events-none" />
++          <div className="sw-lens-sheen absolute inset-0 rounded-full pointer-events-none" />
+         </div>
+ 
+         {renderDest(0, 'overview', labels.home, Home)}
+diff --git a/src/components/Layout.tsx b/src/components/Layout.tsx
+--- a/src/components/Layout.tsx
++++ b/src/components/Layout.tsx
+@@ -133,10 +133,10 @@
+     <div className="min-h-screen sw-canvas-bg text-[#24163D] dark:text-[#F8F6FF] flex flex-col md:flex-row">
+       {/* Tablet Slim Collapsible Rail (768–1199px) & Desktop Full Collapsible Sidebar (>=1200px) */}
+       <aside
+-        className={`hidden md:flex flex-col fixed top-3 left-3 bottom-3 min-[1200px]:top-4 min-[1200px]:left-4 min-[1200px]:bottom-4 z-30 sw-glass-sidebar border rounded-[26px] transition-[width] duration-200 no-print ${
++        className={`hidden md:flex flex-col fixed top-3 left-3 bottom-3 min-[1200px]:top-4 min-[1200px]:left-4 min-[1200px]:bottom-4 z-30 sw-glass-sidebar border transition-[width] duration-200 no-print ${
+           collapsed
+-            ? 'w-[72px] px-2 py-4'
+-            : 'w-[228px] min-[1200px]:w-[248px] px-3.5 py-5'
++            ? 'w-[72px] px-2 py-4 rounded-full'
++            : 'w-[228px] min-[1200px]:w-[248px] px-3.5 py-5 rounded-[26px]'
+         }`}
+         aria-label={t('primaryNav')}
+       >
+diff --git a/src/utils/glassLensClock.ts b/src/utils/glassLensClock.ts
+--- a/src/utils/glassLensClock.ts
++++ b/src/utils/glassLensClock.ts
+@@ -1,4 +1,4 @@
+-import { GlassAnimationRate } from '../types/finance';
++import type { GlassAnimationRate } from '../types/finance';
+ 
+ export type LensFrameCallback = (now: number, dtMs: number) => boolean;
+ 
+@@ -12,7 +12,7 @@
+ const JITTER_TOLERANCE_MS = 1.25;
+ 
+ /**
+- * Shared drift-corrected requestAnimationFrame clock for all Amethyst Glass lens animations.
++ * Shared requestAnimationFrame clock for all Amethyst Glass lens animations.
+  * - Zero idle rendering: stops immediately when no animation needs frames.
+  * - Stops immediately when tab is hidden or Reduced Motion is active.
+  * - Respects Auto (adaptive up to 120Hz), Standard (up to 60Hz), and High (up to 120Hz).
+@@ -153,11 +153,9 @@
+ 
+     if (due) {
+       const dtMs = this.lastEmitTime > 0 ? Math.min(50, Math.max(1, now - this.lastEmitTime)) : 16.67;
+-      // Drift-corrected emit timestamp
+-      this.lastEmitTime =
+-        minInterval !== null && minInterval > 0 && Number.isFinite(minInterval) && elapsedSinceEmit < minInterval * 2.5
+-          ? Math.min(now, this.lastEmitTime + minInterval)
+-          : now;
++      // Use the actual emission time. On a 60 Hz panel the 120 Hz target
++      // would otherwise accumulate 8.3 ms of phantom spring time each frame.
++      this.lastEmitTime = now;
+ 
+       const toRemove: LensClockEntry[] = [];
+       for (const entry of Array.from(this.entries)) {
+diff --git a/src/utils/glassOpticsPhysics.ts b/src/utils/glassOpticsPhysics.ts
+--- a/src/utils/glassOpticsPhysics.ts
++++ b/src/utils/glassOpticsPhysics.ts
+@@ -1,4 +1,4 @@
+-import { GlassOpticsMode } from '../types/finance';
++import type { GlassOpticsMode } from '../types/finance';
+ 
+ export type LensInteractionState = 'resting' | 'holding' | 'dragging' | 'settling';
+ export type ResolvedOpticalQuality = 'enhanced' | 'standard' | 'lightweight';
+@@ -20,6 +20,8 @@
+   quality: ResolvedOpticalQuality;
+   /** Central lens magnification factor (resting: ~1.04-1.08, interactive: ~1.10-1.16) */
+   magnification: number;
++  /** Convex center and curved shoulder blend, 0..1. */
++  lensDistortion: number;
+   /** Perimeter refractive displacement in CSS pixels (~2-5px) */
+   edgeDisplacementPx: number;
+   /** Subtle RGB chromatic dispersion strength (0 = disabled) */
+@@ -56,7 +58,17 @@
+   rectBottom: number;
+ }
+ 
++interface TapGlide {
++  from: number;
++  fromSize: number;
++  to: number;
++  toSize: number;
++  elapsed: number;
++  travelMs: number;
++}
++
+ export interface LensSpringState {
++  glide: TapGlide | null;
+   pos: number;
+   vel: number;
+   size: number;
+@@ -81,6 +93,7 @@
+ 
+ export function createInitialSpringState(pos = 0, size = 0): LensSpringState {
+   return {
++    glide: null,
+     pos,
+     vel: 0,
+     size,
+@@ -129,8 +142,8 @@
+ /**
+  * Computes physically tuned optical shader uniforms for the active interaction state.
+  * Targets:
+- * - Resting central magnification: 1.04-1.08x (1.055x default)
+- * - Interactive magnification: 1.10-1.16x (1.13x default)
++ * - Resting central magnification: 1.04-1.08x (1.045x default)
++ * - Interactive magnification: 1.10-1.16x (1.147x while held)
+  * - Edge displacement: 2.0-5.0 CSS pixels
+  * - Dispersion: imperceptible at rest, slightly increased during lift/drag, 0 in lightweight/a11y
+  */
+@@ -163,6 +176,7 @@
+     return {
+       quality: 'lightweight',
+       magnification: reducedMotion ? 1.0 : 1.04 + l * 0.06,
++      lensDistortion: 0,
+       edgeDisplacementPx: 0,
+       dispersionStrength: 0,
+       specularIntensity: reducedTransparency || highContrast ? 0 : isDark ? 0.22 : 0.35,
+@@ -177,16 +191,15 @@
+   }
+ 
+   const isEnhanced = quality === 'enhanced';
+-  // Resting: ~1.055x (within 1.04-1.08), Interactive: ~1.135x (within 1.10-1.16)
+-  const magnification = 1.055 + l * 0.068 + v * 0.015;
+-  // Edge displacement: ~2.6 CSS px at rest, up to ~4.8 CSS px while lifted & dragging (within 2-5px)
+-  const edgeDisplacementPx = isEnhanced
+-    ? 2.6 + l * 1.6 + v * 0.6
+-    : 2.1 + l * 1.2 + v * 0.4;
+-
+-  // Extremely subtle optical chromatic dispersion (0 in standard/lightweight)
+-  const dispersionStrength = isEnhanced
+-    ? (0.0024 + l * 0.0038 + v * 0.0026) * (0.55 + t * 0.45)
++  // Most of the optical lift comes from contact. A quick tap between
++  // distant tabs still gets a transient bulge as the lens travels.
++  const magnification = 1.045 + l * 0.102 + v * (0.05 - l * 0.038);
++  const edgeDisplacementPx = (isEnhanced ? 2.25 : 2.0) + l * 2.15 + v * 0.6;
++
++  // Dimensionless wavelength spread. Keep the resting rim nearly neutral.
++  // Motion increases dispersion even on a tap between distant destinations.
++  const dispersionStrength = isEnhanced && !reducedMotion
++    ? (0.0012 + l * 0.0076 + v * 0.0032) * (0.78 + t * 0.22)
+     : 0;
+ 
+   const specularIntensity = (isDark ? 0.46 : 0.68) * (0.85 + l * 0.25 + v * 0.12) * (0.45 + t * 0.55);
+@@ -197,17 +210,19 @@
+   return {
+     quality,
+     magnification: Math.min(1.16, Math.max(1.04, magnification)),
++    // Press inflates the glass. A fast tap still bends the passing artwork.
++    lensDistortion: reducedMotion ? 0 : 0.08 + 0.82 * l + v * (0.64 - 0.54 * l),
+     edgeDisplacementPx: Math.min(5.0, Math.max(2.0, edgeDisplacementPx)),
+     dispersionStrength,
+     specularIntensity,
+     lowerReflectionIntensity,
+     fresnelIntensity,
+     touchGlowIntensity,
+-    bevelRatio: isEnhanced ? 0.56 : 0.48,
++    bevelRatio: 0.46 + 0.14 * l,
+     shadowScale: 1 + l * 0.62,
+     dprCap: isEnhanced ? 2.0 : 1.25,
+-    // Keep core tint subtly balanced with transparency while staying solid enough to mask un-refracted DOM icons
+-    coreTintAlpha: isDark ? 0.90 + (1 - t) * 0.09 : 0.90 + (1 - t) * 0.09,
++    // Do not leak a second, undistorted copy of the underlying icon.
++    coreTintAlpha: 1,
+   };
+ }
+ 
+@@ -309,6 +324,22 @@
+   return [nextVal, nextVel];
+ }
+ 
++// Retarget from the actual rendered frame, even on a rapid reversal.
++// A fresh tap is visual feedback only. Page selection stays with the caller.
++export function startLensGlide(state: LensSpringState, pos: number, size: number) {
++  if (state.glide?.to === pos && state.glide.toSize === size) return;
++  const distance = Math.abs(pos + size / 2 - state.pos - state.size / 2);
++  state.glide = {
++    from: state.pos, fromSize: state.size, to: pos, toSize: size, elapsed: 0,
++    travelMs: 160 + Math.min(75, distance * 0.26),
++  };
++}
++
++function smoothUnit(value: number) {
++  const t = Math.min(1, Math.max(0, value));
++  return t * t * (3 - 2 * t);
++}
++
+ export interface SpringStepTargets {
+   pos: number;
+   size: number;
+@@ -329,6 +360,10 @@
+   targets: SpringStepTargets,
+   dtMs: number
+ ): boolean {
++  if (targets.directFollow || targets.reducedMotion ||
++      (state.glide && (state.glide.to !== targets.pos || state.glide.toSize !== targets.size))) {
++    state.glide = null;
++  }
+   if (targets.reducedMotion) {
+     state.pos = targets.pos;
+     state.vel = 0;
+@@ -349,29 +384,63 @@
+   }
+ 
+   const totalDtSec = Math.min(0.05, Math.max(0.001, dtMs / 1000));
+-  const subSteps = totalDtSec > 0.02 ? 2 : 1;
++  const subSteps = Math.ceil(totalDtSec * 120);
+   const dt = totalDtSec / subSteps;
+ 
++  // Measure the entire pointer delta once. Applying it on every substep
++  // introduces a false stop on long frames and changes stretch with refresh rate.
++  if (targets.directFollow) {
++    const speed = Math.max(-2200, Math.min(2200, (targets.pos - state.pos) / totalDtSec));
++    state.vel += (speed - state.vel) * (1 - Math.exp(-totalDtSec / 0.028));
++    state.pos = targets.pos;
++  } else if (!state.glide) {
++    // A fast flick near the ends must not throw the lens past the chosen slot.
++    const delta = targets.pos - state.pos;
++    state.vel = Math.sign(delta) * Math.min(Math.max(0, Math.sign(delta) * state.vel), Math.abs(delta) * 18);
++  }
++
+   for (let s = 0; s < subSteps; s++) {
+-    if (targets.directFollow) {
+-      // Zero-lag fingertip connection while deriving smooth velocity for surface tension deformation
+-      const instantVel = (targets.pos - state.pos) / Math.max(0.008, dt);
+-      state.vel = state.vel * 0.55 + Math.max(-2200, Math.min(2200, instantVel)) * 0.45;
+-      state.pos = targets.pos;
++    const glide = state.glide;
++    let press = 0;
++    let recoil = 0;
++    if (glide) {
++      glide.elapsed += dt * 1000;
++      const t = glide.elapsed / glide.travelMs;
++      const u = Math.min(1, t);
++      // Fast takeoff, soft braking, a single bounded rebound at the destination.
++      const travel = 1 - (1 - u) ** 3 * (1 + 3 * u);
++      const delta = glide.to - glide.from + (glide.toSize - glide.fromSize) / 2;
++      const bounce = Math.sin(Math.PI * Math.min(1, Math.max(0, (t - 0.62) / 0.76))) ** 2;
++      const over = Math.max(-3.5, Math.min(3.5, delta * 0.055));
++      const next = glide.from + (glide.to - glide.from) * travel + over * bounce;
++      state.vel = (next - state.pos) / dt;
++      state.pos = next;
++      state.size = glide.fromSize + (glide.toSize - glide.fromSize) * travel;
++      state.sizeVel = 0;
++      press = (Math.abs(delta) < 1 ? 0.48 : 0.82) * (1 - smoothUnit((t - 0.24) / 0.54));
++      recoil = 0.052 * (1 - smoothUnit(t / 0.56)) - 0.062 * bounce + 0.027 * smoothUnit((t - 1) / 0.24);
++      if (t >= 1.38) {
++        state.pos = glide.to;
++        state.size = glide.toSize;
++        state.vel = 0;
++        state.glide = null;
++      }
+     } else {
+-      // Short, critically damped settling (lightly underdamped zeta ~ 0.90) — no exaggerated bounce!
+-      [state.pos, state.vel] = stepScalarSpring(state.pos, state.vel, targets.pos, 460, 38.5, dt);
++      if (!targets.directFollow) {
++        [state.pos, state.vel] = stepScalarSpring(state.pos, state.vel, targets.pos, 570, 42, dt);
++      }
++      [state.size, state.sizeVel] = stepScalarSpring(state.size, state.sizeVel, targets.size, 420, 37, dt);
+     }
+-
+-    [state.size, state.sizeVel] = stepScalarSpring(state.size, state.sizeVel, targets.size, 420, 37, dt);
+-    [state.lift, state.liftVel] = stepScalarSpring(state.lift, state.liftVel, targets.lift, 380, 33, dt);
++    [state.lift, state.liftVel] = stepScalarSpring(
++      state.lift, state.liftVel, Math.max(targets.lift, press), 560, 37, dt
++    );
+ 
+     // Restrained velocity-based stretch clamped tightly to preserve glass surface tension
+     const velocityStretch = targets.directFollow
+       ? Math.max(-0.08, Math.min(0.11, (Math.abs(state.vel) / 1400) * 0.10))
+       : Math.max(-0.04, Math.min(0.06, (Math.abs(state.vel) / 1800) * 0.055));
+-    const stretchTarget = Math.max(-0.06, Math.min(0.12, targets.targetStretch + velocityStretch));
+-    [state.stretch, state.stretchVel] = stepScalarSpring(state.stretch, state.stretchVel, stretchTarget, 340, 29, dt);
++    const stretchTarget = Math.max(-0.06, Math.min(0.12, targets.targetStretch + velocityStretch + recoil));
++    [state.stretch, state.stretchVel] = stepScalarSpring(state.stretch, state.stretchVel, stretchTarget, glide ? 1050 : 510, glide ? 40 : 33, dt);
+ 
+     [state.lightX, state.lightVelX] = stepScalarSpring(state.lightX, state.lightVelX, targets.lightX, 210, 25, dt);
+     [state.lightY, state.lightVelY] = stepScalarSpring(state.lightY, state.lightVelY, targets.lightY, 210, 25, dt);
+@@ -389,7 +458,7 @@
+   state.touchGlow = Math.max(0, Math.min(1, state.touchGlow));
+ 
+   const settled =
+-    !targets.directFollow &&
++    !state.glide && !targets.directFollow &&
+     Math.abs(state.pos - targets.pos) < 0.18 &&
+     Math.abs(state.vel) < 1.2 &&
+     Math.abs(state.size - targets.size) < 0.18 &&
+@@ -432,12 +501,24 @@
+ export function computeDeformationScale(
+   axis: 'x' | 'y',
+   lift: number,
+-  stretch: number
++  stretch: number,
++  dock?: { x: number; width: number; trackWidth: number }
+ ): { scaleX: number; scaleY: number } {
+-  const baseLiftScale = 1 + Math.max(0, Math.min(1, lift)) * 0.045;
++  const pressure = Math.max(0, Math.min(1, lift));
++  const baseLiftScale = 1 + pressure * (axis === 'x' ? 0.225 : 0.18);
+   const clampedStretch = Math.max(-0.06, Math.min(0.11, stretch));
+-  // Subtle area-preserving perpendicular compression
+-  const major = baseLiftScale * (1 + clampedStretch);
++  let major = baseLiftScale * (1 + clampedStretch);
++  if (axis === 'x' && dock && dock.width > 0 && dock.trackWidth > 0) {
++    // The dock includes a wider Transactions tab and a narrower Add button.
++    // Broaden the optical footprint between tabs without changing hit targets.
++    const clearance = Math.min(dock.x, dock.trackWidth - dock.x - dock.width);
++    const t = Math.max(0, Math.min(1, (clearance - 6) / (0.8 * dock.width)));
++    const between = t * t * (3 - 2 * t);
++    const coverage = Math.min(1.51, 0.278 * dock.trackWidth / dock.width);
++    major += pressure * between * Math.max(0, coverage - baseLiftScale);
++    // Reserve the outer screen margin for the first and last destinations.
++    major = Math.min(major, 1 + 2 * (Math.max(0, clearance) + 5) / dock.width);
++  }
+   const minor = baseLiftScale / (1 + clampedStretch * 0.58);
+   return axis === 'x' ? { scaleX: major, scaleY: minor } : { scaleX: minor, scaleY: major };
+ }
+diff --git a/src/utils/glassOpticsPhysics.test.ts b/src/utils/glassOpticsPhysics.test.ts
+--- a/src/utils/glassOpticsPhysics.test.ts
++++ b/src/utils/glassOpticsPhysics.test.ts
+@@ -10,6 +10,7 @@
+   resolveOpticalQuality,
+   shouldCancelOnLostPointerCapture,
+   shouldSuppressNavClick,
++  startLensGlide,
+   stepLensSpring,
+ } from './glassOpticsPhysics';
+ 
+@@ -276,3 +277,137 @@
+   assert.equal(rmState.lift, 0);
+   assert.equal(rmState.stretch, 0);
+ });
++
++test('Drag velocity, pressure and stretch stay consistent at 30, 60 and 120 Hz', () => {
++  const states = [30, 60, 120].map((hz) => {
++    const state = createInitialSpringState(0, 70);
++    for (let i = 1; i <= hz / 5; i++) {
++      stepLensSpring(state, {
++        pos: 600 * i / hz, size: 70, lift: 1, targetStretch: 0,
++        lightX: 0.4, lightY: -0.5, touchGlow: 1, directFollow: true, reducedMotion: false,
++      }, 1000 / hz);
++    }
++    return state;
++  });
++  for (const state of states) {
++    assert.equal(state.pos, 120);
++    assert.ok(Math.abs(state.vel - 600) < 1);
++    assert.ok(Math.abs(state.stretch - states[0].stretch) < 0.003);
++    assert.ok(Math.abs(state.lift - states[0].lift) < 0.001);
++    const vertical = computeDeformationScale('y', state.lift, state.stretch);
++    assert.ok(vertical.scaleY > vertical.scaleX);
++  }
++});
++
++test('Fast release or reversal stays within a pixel of the end slot and settles', () => {
++  for (const vel of [-2200, 2200]) {
++    const state = createInitialSpringState(98, 72);
++    state.vel = vel;
++    state.interaction = 'settling';
++    for (let i = 0; i < 60; i++) {
++      stepLensSpring(state, {
++        pos: 100, size: 72, lift: 0, targetStretch: 0, lightX: -0.25, lightY: -0.78,
++        touchGlow: 0, directFollow: false, reducedMotion: false,
++      }, 1000 / 60);
++      assert.ok(state.pos >= 98 && state.pos < 101);
++    }
++    assert.equal(state.pos, 100);
++    assert.equal(state.interaction, 'resting');
++  }
++});
++
++test('Chromatic spread responds to lift and speed while respecting accessibility and quality', () => {
++  const options = {
++    quality: 'enhanced' as const, glassTransparency: 100, lift: 1, speedNorm: 0,
++    isDark: false, highContrast: false, reducedTransparency: false, reducedMotion: false,
++  };
++  const held = computeOpticalParams(options).dispersionStrength;
++  const rest = computeOpticalParams({ ...options, lift: 0 }).dispersionStrength;
++  const fast = computeOpticalParams({ ...options, speedNorm: 1 }).dispersionStrength;
++  assert.ok(rest < held && held < fast && fast <= 0.012);
++  assert.equal(computeOpticalParams({ ...options, speedNorm: 3, lift: 2 }).dispersionStrength, fast);
++  for (const flag of ['reducedMotion', 'highContrast', 'reducedTransparency']) {
++    assert.equal(computeOpticalParams({ ...options, [flag]: true }).dispersionStrength, 0);
++  }
++  for (const quality of ['standard', 'lightweight'] as const) {
++    assert.equal(computeOpticalParams({ ...options, quality }).dispersionStrength, 0);
++  }
++});
++
++test('Convex distortion builds on lift and stays bounded on fast drags', () => {
++  const opts = {
++    quality: 'enhanced' as const, lift: 0, speedNorm: 0, glassTransparency: 75,
++    reducedMotion: false, highContrast: false, reducedTransparency: false, isDark: false,
++  };
++  const rest = computeOpticalParams(opts).lensDistortion;
++  const held = computeOpticalParams({ ...opts, lift: 1 }).lensDistortion;
++  const moving = computeOpticalParams({ ...opts, lift: 1.08, speedNorm: 2 }).lensDistortion;
++  assert.ok(rest < held && held < moving && moving <= 1);
++  assert.equal(computeOpticalParams({ ...opts, lift: 1, quality: 'standard' }).lensDistortion, held);
++  for (const flag of ['reducedMotion', 'highContrast', 'reducedTransparency']) {
++    assert.equal(computeOpticalParams({ ...opts, lift: 1, [flag]: true }).lensDistortion, 0);
++  }
++  assert.equal(computeOpticalParams({ ...opts, lift: 1, quality: 'lightweight' }).lensDistortion, 0);
++});
++
++test('Dock covers neighboring tabs while sliding and fits at either end', () => {
++  for (const trackWidth of [300, 370, 410, 430]) {
++    const width = (trackWidth - 72) / 4.22;
++    const scale = (x: number, lift = 1, stretch = 0) =>
++      computeDeformationScale('x', lift, stretch, { x, width, trackWidth }).scaleX;
++    const right = trackWidth - width - 7;
++    const middle = (trackWidth - width) / 2;
++    assert.equal(scale(middle, 0), 1);
++    assert.ok(scale(middle) > scale(7));
++    assert.ok(Math.abs(scale(7) - scale(right)) < 1e-6);
++    for (const x of [7, right]) assert.ok((scale(x, 1, 0.11) - 1) * width < 24.01);
++  }
++});
++
++const tapTarget = (pos: number, size: number) => ({
++  pos, size, lift: 0, targetStretch: 0, lightX: -0.25, lightY: -0.78,
++  touchGlow: 0, directFollow: false, reducedMotion: false,
++});
++
++test('A tap glides, rebounds once and lands exactly at each refresh rate', () => {
++  for (const hz of [30, 60, 90, 120]) {
++    for (const [from, to] of [[7, 297], [297, 7], [7, 55]]) {
++      const state = createInitialSpringState(from, 66);
++      startLensGlide(state, to, 80);
++      let peak = 0, overshoots = 0, above = false, alive = true, frames = 0;
++      while (alive && frames++ < hz) {
++        alive = stepLensSpring(state, tapTarget(to, 80), 1000 / hz);
++        const offset = Math.sign(to - from) * (state.pos - to);
++        if (frames === 1) assert.ok(offset < 0 && state.pos !== from);
++        if (offset > 0.05 && !above) overshoots++;
++        above = offset > 0.05;
++        peak = Math.max(peak, offset);
++      }
++      assert.equal(overshoots, 1);
++      assert.ok(peak > 1 && peak <= 3.501);
++      assert.equal(state.pos, to);
++      assert.equal(state.size, 80);
++      assert.equal(alive, false);
++      assert.equal(state.glide, null);
++    }
++  }
++});
++
++test('A new tap retargets from the current frame, and dragging or reduced motion cancels the glide', () => {
++  const state = createInitialSpringState(5, 74);
++  startLensGlide(state, 310, 60);
++  stepLensSpring(state, tapTarget(310, 60), 45);
++  const at = state.pos;
++  startLensGlide(state, 5, 74);
++  assert.equal(state.pos, at);
++  stepLensSpring(state, tapTarget(5, 74), 16);
++  assert.ok(state.pos < at && state.pos > 5);
++  stepLensSpring(state, { ...tapTarget(131, 74), directFollow: true }, 16);
++  assert.equal(state.pos, 131);
++  assert.equal(state.glide, null);
++  startLensGlide(state, 300, 80);
++  assert.equal(stepLensSpring(state, { ...tapTarget(300, 80), reducedMotion: true }, 16), false);
++  assert.equal(state.pos, 300);
++  assert.equal(state.glide, null);
++  assert.equal(state.lift, 0);
++});
+diff --git a/src/utils/glassWebGLRenderer.ts b/src/utils/glassWebGLRenderer.ts
+--- a/src/utils/glassWebGLRenderer.ts
++++ b/src/utils/glassWebGLRenderer.ts
+@@ -1,4 +1,4 @@
+-import { OpticalParams, ResolvedOpticalQuality } from './glassOpticsPhysics';
++import type { OpticalParams, ResolvedOpticalQuality } from './glassOpticsPhysics';
+ 
+ export interface GlassLensRenderFrame {
+   /** Lens top-left relative to track origin in CSS px */
+@@ -6,7 +6,6 @@
+   y: number;
+   w: number;
+   h: number;
+-  cornerRadius: number;
+   scaleX: number;
+   scaleY: number;
+   opacity: number;
+@@ -35,7 +34,6 @@
+   activeBtn?: HTMLElement | null;
+   addBtn?: HTMLElement | null;
+   activeColor?: string;
+-  inactiveColor?: string;
+ }
+ 
+ export const LENS_CANVAS_PAD_PX = 20;
+@@ -60,9 +58,8 @@
+ uniform vec2 uCanvasSize;       // CSS px (track + 2*pad)
+ uniform vec2 uLensCenter;       // CSS px in canvas space (top-left origin)
+ uniform vec2 uLensHalfSize;     // CSS px half width/height (post-deformation)
+-uniform vec2 uScale;            // deformation scaleX, scaleY
+-uniform float uRadius;          // CSS px corner radius
+ uniform float uMagnification;   // 1.04 - 1.16
++uniform float uLensDistortion;  // convex profile blend
+ uniform float uEdgeDispPx;      // 2.0 - 5.0 CSS px
+ uniform float uDispersion;      // 0.0 - 0.012
+ uniform float uSpecular;        // primary upper reflection
+@@ -75,7 +72,7 @@
+ uniform float uOpacity;         // 0..1
+ uniform float uIsDark;          // 0 or 1
+ uniform float uTransparency;    // 0..1
+-uniform float uCoreTintAlpha;   // 0.88..0.99
++uniform float uCoreTintAlpha;   // coverage of synchronized artwork
+ uniform float uQualityEnhanced; // 1.0 enhanced, 0.0 standard
+ uniform vec2 uLightPos;         // normalized -1..1
+ uniform vec2 uTouchPos;         // normalized -1..1
+@@ -86,14 +83,9 @@
+   return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+ }
+ 
+-// Analytical outward gradient of the rounded capsule SDF
+-vec2 gradRoundedBox(vec2 p, vec2 b, float r) {
+-  vec2 eps = vec2(0.75, 0.0);
+-  float gx = sdRoundedBox(p + eps.xy, b, r) - sdRoundedBox(p - eps.xy, b, r);
+-  float gy = sdRoundedBox(p + eps.yx, b, r) - sdRoundedBox(p - eps.yx, b, r);
+-  vec2 g = vec2(gx, gy);
+-  float len = length(g);
+-  return len > 0.0001 ? g / len : vec2(0.0, -1.0);
++float band(float distancePx, float center, float width) {
++  float d = (distancePx - center) / width;
++  return exp(-d * d);
+ }
+ 
+ vec4 sampleArtwork(vec2 cssCoord) {
+@@ -108,133 +100,161 @@
+   vec2 rel = pCss - uLensCenter;
+ 
+   float minHalf = max(4.0, min(uLensHalfSize.x, uLensHalfSize.y));
+-  float effRadius = min(uRadius, minHalf);
++  // Capsule radius is half the shorter *deformed* side. Recompute it
++  // after every stretch so both ends remain semicircles throughout a drag.
++  float effRadius = min(uLensHalfSize.x, uLensHalfSize.y);
+   float sd = sdRoundedBox(rel, uLensHalfSize, effRadius);
+ 
+   // Outside SDF: render soft physical elevation drop shadow only
+-  float shadowSpread = mix(9.0, 19.0, uLift) * uShadowScale;
+-  float shadowOffsetY = mix(3.5, 9.5, uLift);
++  float shadowSpread = mix(8.0, 13.0, uLift) * uShadowScale;
++  float shadowOffsetY = mix(2.0, 5.5, uLift);
+   float sdShadow = sdRoundedBox(rel - vec2(0.0, shadowOffsetY), uLensHalfSize, effRadius);
+ 
+-  float aa = 1.15;
++  float aa = max(0.35, 0.7 * fwidth(sd));
+   float insideMask = 1.0 - smoothstep(-aa, aa, sd);
+ 
+   // Subtle shadow alpha outside the glass body
+   float shFalloff = exp(-max(sdShadow, 0.0) / max(3.5, shadowSpread * 0.42));
+-  float shTint = smoothstep(shadowSpread, 0.0, max(sdShadow, 0.0));
++  float shTint = 1.0 - smoothstep(0.0, shadowSpread, max(sdShadow, 0.0));
+   vec3 shadowCol = mix(vec3(0.18, 0.10, 0.34), vec3(0.02, 0.01, 0.06), uIsDark);
+-  float shadowAlpha = shFalloff * shTint * mix(0.16, 0.30, uLift) * (1.0 - insideMask) * uOpacity;
++  float shadowAlpha = shFalloff * shTint * mix(0.10, 0.18, uLift) * (1.0 - insideMask) * uOpacity;
+ 
+   // Ambient subtle amethyst caustic tinted under shadow when lifted
+   vec3 ambientGlowCol = mix(vec3(0.49, 0.32, 0.88), vec3(0.68, 0.56, 0.99), uIsDark);
+-  float glowRing = exp(-max(sd, 0.0) / 8.0) * uLift * (0.08 + 0.08 * uTransparency) * (1.0 - insideMask);
++  float glowRing = exp(-max(sd, 0.0) / 8.0) * uLift * (0.03 + 0.04 * uTransparency) * (1.0 - insideMask);
+ 
+   if (insideMask <= 0.002 && shadowAlpha <= 0.002 && glowRing <= 0.002) {
+     discard;
+   }
+ 
+-  // Compute convex dome depth profile
+-  float bevel = max(6.0, minHalf * uBevelRatio);
++  // The core has a smooth optical axis. Only use the rounded-box normal
++  // within the bevel, where the nearest point on the rounded corner is unique.
+   float inward = max(0.0, -sd);
+-  float t = clamp(inward / bevel, 0.0, 1.0); // 0 at edge, 1 inside flat core
+-
+-  // Smooth quartic bevel profile so center is crystal clear & rim curves steeply
+-  float oneMinusT = 1.0 - t;
+-  float edgeCurvature = pow(oneMinusT, 2.35);
+-  float slope = 1.65 * pow(oneMinusT, 1.35) + 0.18 * (1.0 - clamp(length(rel / max(uLensHalfSize, vec2(1.0))), 0.0, 1.0));
+-
+-  vec2 n2 = gradRoundedBox(rel, uLensHalfSize, effRadius);
+-  // Subtle dome normal leaning outward near perimeter
+-  vec3 N = normalize(vec3(n2 * slope, 1.0));
+-  vec3 V = vec3(0.0, 0.0, 1.0);
+-
+-  // Sample coordinates with radial magnification (stronger near center -> softer at rim)
+-  float radialFactor = clamp(inward / max(minHalf, 1.0), 0.0, 1.0);
+-  float effMag = mix(1.015, uMagnification, smoothstep(0.0, 0.55, radialFactor));
+-  // Subtle pull inward along edge normal to bend underlying artwork like a convex glass droplet
+-  vec2 unscaledRel = rel / max(uScale, vec2(0.85));
+-  vec2 magCoord = uLensCenter + unscaledRel / effMag;
+-
+-  // Perimeter Snell-inspired displacement (2-5 CSS pixels near rim)
+-  float dispStrength = uEdgeDispPx * (0.14 + 0.86 * edgeCurvature);
+-  vec2 baseSample = magCoord - n2 * dispStrength;
+-
+-  // Restrained optical chromatic dispersion strictly near steepest refractive rim
+-  vec3 refractedRgb;
+-  if (uQualityEnhanced > 0.5 && uDispersion > 0.0002) {
+-    float dispPx = uEdgeDispPx * uDispersion * 165.0 * pow(edgeCurvature, 1.55);
+-    vec2 dispVec = n2 * dispPx;
+-    float r = sampleArtwork(baseSample + dispVec).r;
+-    float g = sampleArtwork(baseSample).g;
+-    float b = sampleArtwork(baseSample - dispVec).b;
+-    refractedRgb = vec3(r, g, b);
+-  } else {
+-    refractedRgb = sampleArtwork(baseSample).rgb;
+-  }
+-
+-  // Subtle internal glass body tint: crystal clear center so icons & labels remain 100% sharp!
+-  // On light canvas, use a whisper of cool Amethyst depth near the meniscus instead of milky white wash.
+-  vec3 glassTint = mix(
+-    vec3(0.935, 0.905, 0.995),  // Light: subtle sculpted amethyst pearl
+-    vec3(0.28, 0.20, 0.48),     // Dark: deep translucent amethyst
+-    uIsDark
+-  );
+-  float bodyTintMix = mix(0.045, 0.13, uIsDark) + uLift * 0.025;
+-  float meniscus = smoothstep(0.18, 1.0, edgeCurvature);
+-  vec3 meniscusCol = mix(
+-    vec3(0.76, 0.67, 0.98),
+-    vec3(0.64, 0.50, 0.99),
+-    uIsDark
+-  );
+-  // Subtle dark ambient inner bevel shadow (gives true glass wall thickness without washing center text)
+-  vec3 rimDepthCol = mix(vec3(0.46, 0.32, 0.78), vec3(0.06, 0.04, 0.14), uIsDark);
+-  float innerDepthShadow = smoothstep(0.0, 1.0, meniscus) * (1.0 - smoothstep(0.0, 1.8, inward));
+-  vec3 color = mix(refractedRgb, glassTint, bodyTintMix * (0.35 + 0.65 * meniscus));
+-  color = mix(color, meniscusCol, meniscus * mix(0.13, 0.16, uIsDark) * (0.55 + 0.45 * uTransparency));
+-  color = mix(color, rimDepthCol, innerDepthShadow * mix(0.10, 0.20, uIsDark));
+-
+-  // Virtual environmental key light responding to pointer/drag direction
+-  vec3 keyLightDir = normalize(vec3(uLightPos.x * 0.65, uLightPos.y * 0.72, 0.88));
+-  vec3 halfVec = normalize(keyLightDir + V);
+-  float specTight = pow(max(dot(N, halfVec), 0.0), 64.0) * smoothstep(0.15, 0.95, meniscus);
+-
+-  // Fine pearlescent upper crescent reflection hugging ONLY the top curved bevel (never floods text)
+-  float topMask = smoothstep(0.25, -0.92, (rel.y / max(uLensHalfSize.y, 1.0)));
+-  float upperBand = exp(-pow((inward - 1.9) / 2.2, 2.0)) * topMask;
+-  float upperLipEdge = exp(-pow((inward - 0.75) / 0.85, 2.0)) * topMask;
+-
+-  // Opposing lower internal bounce reflection hugging bottom bevel
+-  vec3 bounceLightDir = normalize(vec3(-uLightPos.x * 0.55, 0.88, 0.62));
+-  vec3 bounceHalf = normalize(bounceLightDir + V);
+-  float bounceSpec = pow(max(dot(N, bounceHalf), 0.0), 28.0) * meniscus;
+-  float bottomMask = smoothstep(-0.15, 0.96, (rel.y / max(uLensHalfSize.y, 1.0)));
+-  float lowerBand = exp(-pow((inward - 2.3) / 2.6, 2.0)) * bottomMask;
+-
+-  // Schlick-style Fresnel rim brightness concentrated cleanly along the curved edge
+-  float ndv = clamp(dot(N, V), 0.0, 1.0);
+-  float fresnel = pow(1.0 - ndv, 3.35) * smoothstep(0.12, 0.95, edgeCurvature);
+-  float rimDir = 0.56 + 0.44 * clamp(dot(n2, normalize(vec2(uLightPos.x, uLightPos.y - 0.3))), -1.0, 1.0);
+-
+-  vec3 pearlSpecCol = mix(vec3(1.0, 1.0, 1.0), vec3(0.95, 0.92, 1.0), uIsDark);
+-  vec3 bounceCol = mix(vec3(0.84, 0.76, 1.0), vec3(0.68, 0.56, 1.0), uIsDark);
+-  vec3 rimCol = mix(vec3(1.0, 0.99, 1.0), vec3(0.86, 0.78, 1.0), uIsDark);
+-
+-  color += pearlSpecCol * (specTight * 0.42 + upperBand * 0.46 + upperLipEdge * 0.38) * uSpecular;
+-  color += bounceCol * (bounceSpec * 0.24 + lowerBand * 0.32) * uLowerRefl;
+-  color += rimCol * (fresnel * rimDir * 0.38) * uFresnel;
+-
+-  // Subtle Amethyst contour stroke for crisp lens edge separation on light pearl canvas
+-  float innerBorder = exp(-pow((inward - 0.45) / 0.60, 2.0));
+-  vec3 borderCol = mix(vec3(0.44, 0.27, 0.85), vec3(0.80, 0.71, 1.0), uIsDark);
+-  color = mix(color, borderCol, innerBorder * mix(0.28, 0.34, uIsDark) * (0.65 + 0.35 * uLift));
+-
+-  // Fingertip-anchored caustic glow originating beneath touch point during hold/drag (kept delicate)
+-  if (uTouchGlow > 0.005) {
+-    vec2 touchCss = uTouchPos * uLensHalfSize;
+-    float td = length(rel - touchCss) / max(minHalf * 1.15, 1.0);
+-    float touchCaustic = exp(-td * td * 2.4) * uTouchGlow;
+-    vec3 glowTint = mix(vec3(0.82, 0.74, 1.0), vec3(0.72, 0.58, 1.0), uIsDark);
+-    color = mix(color, glowTint, touchCaustic * mix(0.14, 0.22, uIsDark));
++  float bevel = min(0.92 * effRadius, minHalf * uBevelRatio);
++  float wall = 1.0 - clamp(inward / max(1.0, bevel), 0.0, 1.0);
++  vec2 core = max(vec2(0.0), uLensHalfSize - effRadius);
++  vec2 arc = rel - clamp(rel, -core, core);
++  vec2 normal = arc / max(length(arc), 0.001);
++  float curvature = wall * wall;
++  float sine = mix(0.96 * curvature, 0.985 * smoothstep(0.0, 1.0, wall), uLensDistortion);
++  vec3 N = vec3(normal * sine, sqrt(1.0 - sine * sine));
++  vec3 transmitted = refract(vec3(0.0, 0.0, -1.0), N, 1.0 / 1.48);
++  float bend = length(transmitted.xy) / max(0.3, -transmitted.z);
++
++  // Stretch the boundary independently of the typography. Limit lateral
++  // movement on wide sidebar rows so the leading icon stays inside the lens.
++  vec2 aspect = min(vec2(1.0), 1.75 * minHalf / uLensHalfSize);
++  vec2 zoom = rel * (1.0 - 1.0 / uMagnification) * aspect;
++  // Bend the artwork around the shoulder, then compress it at the rim.
++  // The outermost rays pick up adjacent artwork as the lens crosses a tab.
++  float depth = min(uEdgeDispPx, bevel * 0.35);
++  vec2 shoulder = normal * depth * wall * (1.0 - wall);
++  vec2 thinGlass = pCss - zoom - shoulder + bend * (zoom + normal * depth);
++
++  // A shallow aspheric face meets a rolled shoulder. Project the refracted
++  // ray through the local glass thickness onto the cached artwork plane.
++  // The wall normal turns through a half circle at either end of the pill.
++  vec2 uv = rel / uLensHalfSize;
++  float dome = max(0.0, 1.0 - dot(uv, uv));
++  float cap = smoothstep(0.02, 0.76, abs(normal.x));
++  float thickness = bevel * (0.14 + 0.68 * N.z);
++  vec2 ray = transmitted.xy * (thickness / max(0.3, -transmitted.z));
++  vec2 bulge = rel * aspect * dome * (0.044 + 0.043 * dome);
++  // Ease radial magnification near the shoulder, leaving the tangential
++  // component intact. Stretch strokes around the ends as they pass.
++  vec2 radial = normal * dot(normal, zoom);
++  vec2 face = zoom + bulge - radial * (0.49 * smoothstep(0.0, 0.77, wall));
++  vec2 across = smoothstep(vec2(0.40), vec2(0.94), abs(uv.yx));
++  vec2 wrap = rel * aspect * across * vec2(0.13, 0.396) * smoothstep(0.0, 0.65, wall);
++  wrap -= normal * dot(normal, wrap) * 0.46;
++  wrap *= mix(0.46, 1.0, aspect.x);
++  // At grazing angles the glass tapers away. Sweep back out to the
++  // surrounding artwork in a narrow lip, compressing it along the rim.
++  float lip = smoothstep(0.55, 1.09, wall);
++  vec2 projected = ray * mix(0.32, 0.96, cap) - face;
++  vec2 outside = normal * depth * (0.63 + 0.76 * cap);
++  vec2 thickGlass = pCss + mix(projected, outside, lip) - wrap * (1.0 - 0.49 * lip);
++  vec2 baseSample = mix(thinGlass, thickGlass, uLensDistortion);
++
++  vec3 color = sampleArtwork(baseSample).rgb;
++  // Lateral chromatic aberration follows the local glass normal. The
++  // steep wall separates wavelengths more than the flat optical center.
++  // Offsets are in CSS pixels on all display densities. Leave green sharp.
++  float spectral = uQualityEnhanced * clamp(uDispersion / 0.012, 0.0, 1.0);
++  // Cap the colored region at 7 CSS px even on a near-circular tablet
++  // button, where the curved rim comes close to the corners of the icon.
++  float rim = 1.0 - smoothstep(3.8, 7.0, inward);
++  float spread = spectral * smoothstep(0.23, 0.80, wall) * rim;
++  if (spread > 0.001) {
++    float offset = min(2.3, 0.17 * bevel) * spread * (0.91 + 0.55 * bend);
++    vec2 rayOffset = normal * offset;
++    vec3 separated = vec3(sampleArtwork(baseSample + 0.84 * rayOffset).r,
++                          color.g,
++                          sampleArtwork(baseSample - rayOffset).b);
++    // Keep fine lettering connected as it crosses the meniscus.
++    color = mix(color, separated, 0.78);
++  }
++
++  // A narrow internal reflection borrows color from the opposite slope
++  // of the local bevel, especially when passing the purple Add action.
++  if (uQualityEnhanced > 0.5 && inward < 5.0) {
++    vec2 reflectedUV = pCss + normal * (2.0 * inward + (0.5 + 0.85 * uLensDistortion) * depth);
++    vec3 reflected = sampleArtwork(reflectedUV).rgb;
++    float edgeLight = band(inward, 1.65, 1.25) * (0.05 + 0.33 * uLift);
++    color = mix(color, reflected, edgeLight);
++  }
++
++  // A moving softbox and its opposite reflection follow the curved surface.
++  // Vary their intensity along straight sections as well as around the caps.
++  vec2 light = uLightPos + uTouchPos * (0.15 * uLift);
++  vec2 key = normalize(vec2(light.x * 1.8 - 0.24, min(-0.12, light.y * 0.55 - 0.66)));
++  vec2 facing = normal + 0.34 * uv;
++  facing /= max(length(facing), 0.001);
++  float alignment = dot(facing, key);
++  float keyArc = smoothstep(0.35, 1.0, alignment);
++  float returnArc = smoothstep(0.45, 1.0, -alignment);
++  float spot = band(length(uv - light), 0.0, 0.58);
++  float glint = band(inward, 0.92, 0.68);
++  float reflection = band(inward, 2.45, 1.55);
++  float fresnel = pow(1.0 - N.z, 3.0);
++  float strength = (0.35 + 0.65 * uLift) * (0.6 + 0.4 * uTransparency);
++
++  // Narrow internal shadow at grazing angles, edged by a silver highlight.
++  vec3 rimShade = mix(vec3(0.26, 0.16, 0.48), vec3(0.018, 0.012, 0.05), uIsDark);
++  float depthBand = band(inward, 2.75, 2.15) * (1.0 - 0.65 * keyArc);
++  color = mix(color, rimShade, strength * (0.23 + 0.33 * uIsDark) * depthBand);
++  color = mix(color, rimShade, (0.20 + 0.34 * strength) * band(inward, 0.12, 0.52));
++  vec3 pearl = vec3(1.0, 0.99, 1.0);
++  vec3 bounce = mix(vec3(0.76, 0.66, 1.0), vec3(0.61, 0.50, 0.98), uIsDark);
++  float sideFlash = band(abs(uv.x), 0.93, 0.15) * band(uv.y, light.y * 0.65, 0.36);
++  float shine = uSpecular * (glint * (0.22 + keyArc + sideFlash * 0.74) + reflection * (0.32 * keyArc + 0.42 * spot));
++  shine += uFresnel * fresnel * (0.42 + keyArc);
++  color = mix(color, pearl, min(0.97, shine));
++  color = mix(color, bounce, uLowerRefl * returnArc * (1.8 * glint + 0.56 * reflection));
++  color = mix(color, pearl, uTouchGlow * spot * wall * 0.36);
++
++  // The inset reflection is deeper halfway along the straight edges.
++  // It narrows around the end caps, opposite a fine transmitted glint.
++  float arch = (1.0 - cap) * max(0.0, 1.0 - uv.x * uv.x);
++  float inset = 1.40 + 2.85 * arch + 0.45 * alignment;
++  float innerArc = band(inward, inset, 0.65 + 0.86 * arch);
++  float contrast = uLensDistortion * strength;
++  color = mix(color, rimShade * 0.52, contrast * innerArc *
++              (0.23 + 0.55 * uIsDark) * (0.84 - 0.44 * alignment));
++  float caustic = band(inward, inset + 1.16, 0.64);
++  color = mix(color, pearl, contrast * caustic * (0.08 + 0.24 * keyArc + 0.12 * returnArc));
++
++  // The reflected highlight also splits on smooth backgrounds. Sample
++  // its curved band at three depths so the fringe travels with the light.
++  if (spread > 0.001 && inward < 4.5) {
++    float shift = 0.96 * spectral;
++    float mid = band(inward, 1.72, 0.84);
++    vec3 fringe = vec3(band(inward, 1.72 - shift, 0.84),
++                       mid, band(inward, 1.72 + shift, 0.84));
++    // Remove the achromatic component already contributed by the white glint.
++    fringe -= vec3(dot(fringe, vec3(0.25, 0.50, 0.25)));
++    float exposure = 0.13 + 0.18 * (keyArc + returnArc) + 0.13 * sideFlash;
++    color = clamp(color + fringe * spread * exposure, 0.0, 1.0);
+   }
+ 
+   // Compose glass body cleanly with exterior drop shadow + lift glow
+@@ -410,9 +430,8 @@
+   uCanvasSize: WebGLUniformLocation | null;
+   uLensCenter: WebGLUniformLocation | null;
+   uLensHalfSize: WebGLUniformLocation | null;
+-  uScale: WebGLUniformLocation | null;
+-  uRadius: WebGLUniformLocation | null;
+   uMagnification: WebGLUniformLocation | null;
++  uLensDistortion: WebGLUniformLocation | null;
+   uEdgeDispPx: WebGLUniformLocation | null;
+   uDispersion: WebGLUniformLocation | null;
+   uSpecular: WebGLUniformLocation | null;
+@@ -443,7 +462,6 @@
+   private uniforms: UniformLocations | null = null;
+   private cssW = 0;
+   private cssH = 0;
+-  private dpr = 1;
+   private hasTexture = false;
+   private contextLost = false;
+   private onContextChange?: (lost: boolean) => void;
+@@ -547,9 +565,8 @@
+         uCanvasSize: gl.getUniformLocation(program, 'uCanvasSize'),
+         uLensCenter: gl.getUniformLocation(program, 'uLensCenter'),
+         uLensHalfSize: gl.getUniformLocation(program, 'uLensHalfSize'),
+-        uScale: gl.getUniformLocation(program, 'uScale'),
+-        uRadius: gl.getUniformLocation(program, 'uRadius'),
+         uMagnification: gl.getUniformLocation(program, 'uMagnification'),
++        uLensDistortion: gl.getUniformLocation(program, 'uLensDistortion'),
+         uEdgeDispPx: gl.getUniformLocation(program, 'uEdgeDispPx'),
+         uDispersion: gl.getUniformLocation(program, 'uDispersion'),
+         uSpecular: gl.getUniformLocation(program, 'uSpecular'),
+@@ -601,15 +618,19 @@
+       this.canvas.style.width = `${cssW}px`;
+       this.canvas.style.height = `${cssH}px`;
+     }
+-    if (this.artCanvas.width !== pxW || this.artCanvas.height !== pxH) {
+-      this.artCanvas.width = pxW;
+-      this.artCanvas.height = pxH;
++    // Supersample the cached vector source, not the per-frame render target.
++    // This keeps magnified small labels sharp even on 1x desktop screens.
++    const artDpr = quality === 'enhanced' ? Math.max(2, 1.25 * nextDpr) : 1.5;
++    const artW = Math.round(cssW * artDpr);
++    const artH = Math.round(cssH * artDpr);
++    if (this.artCanvas.width !== artW || this.artCanvas.height !== artH) {
++      this.artCanvas.width = artW;
++      this.artCanvas.height = artH;
+     }
+     this.cssW = cssW;
+     this.cssH = cssH;
+-    this.dpr = nextDpr;
+-
+-    ctx.setTransform(nextDpr, 0, 0, nextDpr, 0, 0);
++
++    ctx.setTransform(artW / cssW, 0, 0, artH / cssH, 0, 0);
+     ctx.clearRect(0, 0, cssW, cssH);
+ 
+     if (source.customPaint) {
+@@ -644,12 +665,12 @@
+         Math.max(trackW, trackH) * 0.72
+       );
+       if (isDark) {
+-        wash.addColorStop(0, 'rgba(185, 154, 255, 0.22)');
++        wash.addColorStop(0, 'rgba(185, 154, 255, 0.14)');
+         wash.addColorStop(0.55, 'rgba(129, 140, 248, 0.08)');
+         wash.addColorStop(1, 'rgba(26, 20, 46, 0.02)');
+       } else {
+-        wash.addColorStop(0, 'rgba(112, 69, 217, 0.11)');
+-        wash.addColorStop(0.55, 'rgba(185, 154, 255, 0.14)');
++        wash.addColorStop(0, 'rgba(112, 69, 217, 0.045)');
++        wash.addColorStop(0.55, 'rgba(185, 154, 255, 0.08)');
+         wash.addColorStop(1, 'rgba(255, 255, 255, 0.02)');
+       }
+       ctx.fillStyle = wash;
+@@ -659,14 +680,15 @@
+       if (trackEl) {
+         const trackRect = trackEl.getBoundingClientRect();
+         const activeInk = source.activeColor || (isDark ? '#E5DBFF' : '#5A31BE');
+-        const inactiveInk = source.inactiveColor || (isDark ? '#DCD5F2' : '#423363');
++
+ 
+         // Draw each destination button's exact SVG icon & computed label typography
+         const buttons = source.destButtons || [];
+         for (const btn of buttons) {
+           if (!btn) continue;
+           const isAct = btn === source.activeBtn;
+-          const ink = isAct ? activeInk : inactiveInk;
++          // The lens tints only the part of each destination it covers.
++          const ink = activeInk;
+ 
+           const svg = btn.querySelector('svg');
+           if (svg) {
+@@ -801,9 +823,8 @@
+     gl.uniform2f(u.uCanvasSize, this.cssW, this.cssH);
+     gl.uniform2f(u.uLensCenter, cx, cy);
+     gl.uniform2f(u.uLensHalfSize, hw, hh);
+-    gl.uniform2f(u.uScale, frame.scaleX, frame.scaleY);
+-    gl.uniform1f(u.uRadius, frame.cornerRadius * Math.min(frame.scaleX, frame.scaleY));
+     gl.uniform1f(u.uMagnification, frame.params.magnification);
++    gl.uniform1f(u.uLensDistortion, frame.params.lensDistortion);
+     gl.uniform1f(u.uEdgeDispPx, frame.params.edgeDisplacementPx);
+     gl.uniform1f(u.uDispersion, frame.params.dispersionStrength);
+     gl.uniform1f(u.uSpecular, frame.params.specularIntensity);
+@@ -821,7 +842,16 @@
+     gl.uniform2f(u.uLightPos, frame.lightX, frame.lightY);
+     gl.uniform2f(u.uTouchPos, frame.touchX, frame.touchY);
+ 
++    // The canvas may span the entire sidebar. Shade only the moving lens
++    // and shadow, keeping the full clear above so no old position remains.
++    const sx = this.canvas.width / this.cssW;
++    const sy = this.canvas.height / this.cssH;
++    const left = Math.floor((cx - hw - 32) * sx);
++    const bottom = Math.floor((this.cssH - cy - hh - 42) * sy);
++    gl.enable(gl.SCISSOR_TEST);
++    gl.scissor(left, bottom, Math.ceil((hw * 2 + 64) * sx) + 2, Math.ceil((hh * 2 + 74) * sy) + 2);
+     gl.drawArrays(gl.TRIANGLES, 0, 6);
++    gl.disable(gl.SCISSOR_TEST);
+     gl.bindVertexArray(null);
+     return true;
+   }
+diff --git a/src/components/OpticalGlassPreview.tsx b/src/components/OpticalGlassPreview.tsx
+--- a/src/components/OpticalGlassPreview.tsx
++++ b/src/components/OpticalGlassPreview.tsx
+@@ -162,7 +162,6 @@
+         y: (th - lensH) / 2,
+         w: lensW,
+         h: lensH,
+-        cornerRadius: lensH / 2,
+         scaleX,
+         scaleY,
+         opacity: 1,
+@@ -182,9 +181,11 @@
+     }
+     if (cssLensRef.current) {
+       cssLensRef.current.style.opacity = drewGl ? '0' : '1';
+-      cssLensRef.current.style.width = `${lensW}px`;
+-      cssLensRef.current.style.height = `${lensH}px`;
+-      cssLensRef.current.style.transform = `translate3d(${s.pos}px, ${(th - lensH) / 2}px, 0) scale(${scaleX.toFixed(3)}, ${scaleY.toFixed(3)})`;
++      const width = lensW * scaleX;
++      const height = lensH * scaleY;
++      cssLensRef.current.style.width = `${width}px`;
++      cssLensRef.current.style.height = `${height}px`;
++      cssLensRef.current.style.transform = `translate3d(${s.pos + (lensW - width) / 2}px, ${(th - height) / 2}px, 0)`;
+       cssLensRef.current.dataset.lifted = s.lift > 0.12 ? 'true' : 'false';
+     }
+   }, [
+@@ -320,7 +321,7 @@
+       ref={boxRef}
+       data-testid="glass-optics-preview"
+       data-resolved-quality={resolvedQuality}
+-      className="relative h-16 rounded-2xl overflow-hidden border border-[#24163D]/12 dark:border-white/14 select-none touch-none cursor-grab active:cursor-grabbing"
++      className="relative h-16 rounded-full overflow-hidden border border-[#24163D]/12 dark:border-white/14 select-none touch-none cursor-grab active:cursor-grabbing"
+       style={{
+         WebkitTouchCallout: 'none',
+         WebkitUserSelect: 'none',
